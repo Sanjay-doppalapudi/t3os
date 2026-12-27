@@ -40,11 +40,16 @@ ask() { # <address> [<ssh option>]...
 } 2>/dev/null
 # Several PCs from one stick have the same build ID. The PC is called t3os until its first
 # boot gives it its name. Without a <name>, the first name that it gets counts.
-ours() { # <reply of ask>
-  local its_build its_name
+ours() { # <reply of ask> <address>
+  local its_build its_name at_start=''
   { read -r its_build && read -r its_name; } <<<"$1" || return 1
+  # A PC found before power-on may need several tries to give its first status.
+  if [[ $unanswered == *" $2 "* ]]; then
+    unanswered=${unanswered/" $2 "/}
+    at_start=1
+  fi
   [[ $its_build == "$build" && $old != *" $its_name "* ]] || return 1
-  if [[ -z $name && -n $first && $1 == *$'\nrestarted' ]]; then
+  if [[ -z $name && -n $at_start && $1 == *$'\nrestarted' ]]; then
     old+=" $its_name "
     say "skipping $its_name (already ready). Give its name to wait for it"
     return 1
@@ -59,20 +64,21 @@ ours() { # <reply of ask>
 }
 say() { printf '%3d min  %s\n' $((SECONDS / 60)) "$*"; }
 
-address='' last='' misses=0 changed=$SECONDS warned='' old='' first=1
+address='' last='' misses=0 changed=$SECONDS warned='' old='' first=1 unanswered=''
 say "waiting for the PC (no network while Ubuntu installs)"
 while ((SECONDS < 5400)); do
   if [[ -z $address ]]; then
     pending=''
     for found in $("$here/find.sh" 2>/dev/null | cut -d' ' -f1); do
-      reply=$(ask "$found" "$@") && ours "$reply" || continue
+      if [[ -n $first ]]; then unanswered+=" $found "; fi
+      reply=$(ask "$found" "$@") && ours "$reply" "$found" || continue
       address=$found
       say "found PC at $address"
       break
     done
     first=
     [[ -n $address ]] || reply=$pending
-  elif ! reply=$(ask "$address" "$@") || ! ours "$reply"; then
+  elif ! reply=$(ask "$address" "$@") || ! ours "$reply" "$address"; then
     reply=''
   fi
   if [[ -n $reply ]]; then

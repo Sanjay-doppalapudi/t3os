@@ -429,6 +429,17 @@ sed 1d "answer$n"
         result = self.wait(old, old, new.replace("restarted\n", ""), new, args=("-i", "key"))
         self.assertEqual((result.returncode, result.stdout.splitlines()[-1]), (0, "ready: 192.0.2.9"), result.stdout)
 
+    def test_an_already_ready_pc_can_be_silent_on_the_first_scan(self):
+        silent = "192.0.2.5\n"
+        old = "192.0.2.5\nbuild-1\nbox-1\nready: x\nrestarted\n"
+        new = "192.0.2.9\nbuild-1\nbox-2\nready: x\nrestarted\n"
+        for answers in ((silent, old, new), (silent, new)):
+            with self.subTest(answers=answers):
+                result = self.wait(*answers, args=())
+                self.assertEqual((result.returncode, result.stdout.splitlines()[-1]), (0, "ready: 192.0.2.9"), result.stdout)
+        result = self.wait(silent, old, args=("box-1",))
+        self.assertEqual((result.returncode, result.stdout.splitlines()[-1]), (0, "ready: 192.0.2.5"), result.stdout)
+
     def test_it_leaves_a_pc_that_gets_another_name(self):
         # Two PCs from one stick. The first one found is not the one that we wait for.
         first, second = "192.0.2.5\nbuild-1\n", "192.0.2.9\nbuild-1\nbox\nready: x\nrestarted\n"
