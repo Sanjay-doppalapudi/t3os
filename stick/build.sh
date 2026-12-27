@@ -155,6 +155,7 @@ allowed = {
     "WIFI_SSID", "WIFI_PASS_FILE", "WIFI_PASS", "TS_AUTHKEY_FILE", "TS_AUTHKEY",
     "TS_TAGS", "T3OS_HOME", "EXTRA_CMDLINE", "T3OS_INSTALL_PING", "DO_NOT_TRACK", "T3OS_LAYER",
 }
+sys.stdout.reconfigure(encoding="utf-8")
 with open(sys.argv[1]) as f:
     for line_no, line in enumerate(f, 1):
         try:
