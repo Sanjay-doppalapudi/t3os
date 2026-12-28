@@ -446,6 +446,12 @@ sed 1d "answer$n"
         result = self.wait(silent, ready, args=())
         self.assertEqual((result.returncode, result.stdout.splitlines()[-1]), (0, "ready: 192.0.2.5"), result.stdout)
 
+    def test_a_pc_with_a_generated_name_can_finish_during_the_wait(self):
+        silent = "192.0.2.5\n"
+        ready = "192.0.2.5\nbuild-1\nt3os-abcd\nready: ssh sam@t3os-abcd\nnew install\nrestarted\n"
+        result = self.wait(silent, ready, args=())
+        self.assertEqual((result.returncode, result.stdout.splitlines()[-1]), (0, "ready: 192.0.2.5"), result.stdout)
+
     def test_it_leaves_a_pc_that_gets_another_name(self):
         # Two PCs from one stick. The first one found is not the one that we wait for.
         first, second = "192.0.2.5\nbuild-1\n", "192.0.2.9\nbuild-1\nbox\nready: x\nrestarted\n"
