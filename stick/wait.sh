@@ -22,9 +22,9 @@ if (($#)) && [[ $1 != -* ]]; then # no host name starts with "-", so that is an 
 fi
 known=${T3OS_HOME:-$HOME/.config/t3os}/known_hosts
 
-# One line for each fact: the build ID, the name, the step on its screen, and "restarted"
-# after the last restart. systemd skips the first boot when `done` is there, so only then
-# its condition is "no". Until then the PC still has a restart to go.
+# One line for each fact: the build ID, the name, the step on its screen, "fixed name"
+# for a single-PC build, and "restarted" after the last restart. systemd skips the first
+# boot when `done` is there, so only then its condition is "no".
 ask() { # <address> [<ssh option>]...
   local address=$1
   shift
@@ -33,8 +33,10 @@ ask() { # <address> [<ssh option>]...
   python3 -c 'import os, signal, sys; signal.alarm(30); os.execvp("ssh", ["ssh", *sys.argv[1:]])' \
     -o BatchMode=yes -o ConnectTimeout=5 -o ServerAliveInterval=5 -o StrictHostKeyChecking=yes \
     -o UserKnownHostsFile="$known" "$@" "$user@$address" '
-    cat /etc/t3os/build-id; hostname; echo "$(sed -n "s/^  t3os: //p" /etc/issue)"
+    cat /etc/t3os/build-id; host=$(hostname); echo "$host"
+    echo "$(sed -n "s/^  t3os: //p" /etc/issue)"
     if [ -e /var/lib/t3os/done ] && [ "$(systemctl show -p ConditionResult --value t3os-firstboot)" = no ]; then
+      [ -n "$host" ] && grep -Fxq "T3OS_HOSTNAME=$host" /etc/t3os/settings && echo "fixed name"
       echo restarted
     fi' </dev/null
 } 2>/dev/null
@@ -50,6 +52,11 @@ ours() { # <reply of ask> <address>
   fi
   [[ $its_build == "$build" && $old != *" $its_name "* ]] || return 1
   if [[ -z $name && -n $at_start && $1 == *$'\nrestarted' ]]; then
+    # A late reply can be the only PC. Shared sticks generate a name on each PC.
+    if [[ -z $first && $1 == *$'\nfixed name\nrestarted' ]]; then
+      name=$its_name
+      return 0
+    fi
     old+=" $its_name "
     say "skipping $its_name (already ready). Give its name to wait for it"
     return 1

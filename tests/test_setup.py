@@ -440,6 +440,12 @@ sed 1d "answer$n"
         result = self.wait(silent, old, args=("box-1",))
         self.assertEqual((result.returncode, result.stdout.splitlines()[-1]), (0, "ready: 192.0.2.5"), result.stdout)
 
+    def test_a_pc_with_a_fixed_name_can_be_silent_on_the_first_scan(self):
+        silent = "192.0.2.5\n"
+        ready = "192.0.2.5\nbuild-1\nbox\nready: ssh sam@box\nfixed name\nrestarted\n"
+        result = self.wait(silent, ready, args=())
+        self.assertEqual((result.returncode, result.stdout.splitlines()[-1]), (0, "ready: 192.0.2.5"), result.stdout)
+
     def test_it_leaves_a_pc_that_gets_another_name(self):
         # Two PCs from one stick. The first one found is not the one that we wait for.
         first, second = "192.0.2.5\nbuild-1\n", "192.0.2.9\nbuild-1\nbox\nready: x\nrestarted\n"
