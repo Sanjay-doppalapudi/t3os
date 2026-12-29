@@ -610,14 +610,16 @@ class SilentViewerTests(unittest.TestCase):
         conn.sendall(result.to_bytes(4, "big"))
         return conn
 
-    def test_it_logs_in_shares_the_screen_and_never_asks_for_a_picture(self):
+    def test_it_shares_the_screen_accepts_resizes_and_never_asks_for_a_picture(self):
         viewer = self.start()
         conn = self.log_in(0)
-        self.assertEqual(conn.recv(1), b"\x01")
-        conn.sendall(bytes(24) + b"\x02")  # the size and name of the screen, then a bell
-        conn.settimeout(0.3)
-        with self.assertRaises(TimeoutError):
-            conn.recv(1)
+        with conn.makefile("rb") as client:
+            self.assertEqual(client.read(1), b"\x01")
+            conn.sendall(bytes(24) + b"\x02")  # the size and name of the screen, then a bell
+            self.assertEqual(client.read(8), bytes.fromhex("02000001ffffff21"))  # SetEncodings: DesktopSize
+            conn.settimeout(0.3)
+            with self.assertRaises(TimeoutError):
+                client.read(1)
         conn.close()
         viewer.join(10)
         self.assertFalse(viewer.is_alive())

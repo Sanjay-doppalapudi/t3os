@@ -36,6 +36,7 @@ import shutil
 import signal
 import socket
 import socketserver
+import struct
 import subprocess
 import sys
 import threading
@@ -130,7 +131,9 @@ def watch(vnc_port: int) -> None:
         conn.sendall(des(password, read(16), encrypt=True))
         if any(read(4)):
             raise ValueError(f"wrong VNC password for port {vnc_port}")
-        conn.sendall(b"\x01")  # share the screen with other viewers
+        # Share the screen and accept size changes (SetEncodings, DesktopSize).
+        # Otherwise Xvnc drops this viewer on xrandr and slows to one frame a second.
+        conn.sendall(b"\x01" + struct.pack(">BxHi", 2, 1, -223))
         with contextlib.suppress(ConnectionError):
             while conn.recv(65536):
                 pass
