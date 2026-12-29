@@ -63,6 +63,33 @@ class FileTests(unittest.TestCase):
         for command in commands:
             self.assertIn("--expand-environment=no", command.split())
 
+    @unittest.skipUnless(shutil.which("apt-get"), "needs apt")
+    def test_apt_get_waits_for_another_agent_to_finish_installing(self):
+        import fcntl
+        import select
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # A private package database with one installed package. Nothing to download or install.
+            for folder in ("var/lib/dpkg/updates", "var/lib/apt/lists/partial", "var/cache/apt/archives/partial"):
+                Path(tmp, folder).mkdir(parents=True)
+            dpkg = Path(tmp, "var/lib/dpkg")
+            (dpkg / "status").write_text("Package: t3os-test\nStatus: install ok installed\n"
+                                         "Architecture: all\nVersion: 1\n\n")
+            conf = Path(tmp, "apt.conf")
+            conf.write_text(f'Dir "{tmp}";\nDir::Etc::parts "{ROOT}/etc/apt/apt.conf.d";\n'
+                            f'Dir::State::status "{dpkg}/status";\nDir::Bin::dpkg "/bin/false";\n')
+            with (dpkg / "lock-frontend").open("w") as lock:
+                fcntl.lockf(lock, fcntl.LOCK_EX)
+                proc = subprocess.Popen(
+                    ["apt-get", "install", "-y", "t3os-test"], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                    text=True, env={"PATH": "/usr/bin:/bin", "APT_CONFIG": str(conf)})
+                self.addCleanup(proc.wait)
+                self.addCleanup(proc.kill)
+                # Wait for the lock message or EOF before releasing the lock.
+                select.select([proc.stdout], [], [], 5)
+            _, error = proc.communicate(timeout=10)
+            self.assertEqual(proc.returncode, 0, error)
+
     def test_every_link_to_this_repo_is_the_right_one(self):
         """With a wrong address, `t3os` and the doctor never see a new release."""
         repo, owners = STICK.parent, {}
