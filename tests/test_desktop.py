@@ -847,6 +847,29 @@ class SpaceDaemonTests(unittest.TestCase):
 
 @unittest.skipUnless(sys.platform == "linux" and sys.version_info >= (3, 10), "t3os-space runs only on the box")
 class SweepTests(unittest.TestCase):
+    def test_a_job_that_inherited_the_display_survives_a_lost_screen_and_keeps_its_number_busy(self):
+        space = load_space()
+        n, key = 1000 + os.getpid(), "session"  # outside the range of real screens
+        display = space.display(n)
+        job = subprocess.Popen(["cat"], stdin=subprocess.PIPE, env={
+            "CODEX_THREAD_ID": key, "DISPLAY": display, "T3OS_SCREEN": f"{key} {display}"})
+        self.addCleanup(job.communicate)
+        self.assertIn(job.pid, space.on_display(n, key))  # normal cleanup still finds it
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.multiple(
+                space, HOME=tmp, BY_KEY=tmp, x_socket=lambda n: f"{tmp}/X{n}", listens=lambda n: False,
+                subprocess=mock.DEFAULT, signal_if_same=lambda *args: self.fail(f"unexpected signal: {args}")):
+            spaces = space.Spaces()
+            spaces.live[n], spaces.keys[n] = "agent", key
+            Path(tmp, key).write_text(display + "\n")
+            spaces.release(n)
+            self.assertFalse(Path(tmp, key).exists())
+            space.subprocess.run.assert_called_once_with(
+                ["systemctl", "--user", "stop", f"t3os-space-{n}.slice"], capture_output=True)
+            self.assertIn(job.pid, space.on_display(n, "other-session", lost=True))
+            self.assertTrue(space.taken(n))
+            job.communicate()
+            self.assertFalse(space.taken(n))
+
     def test_finds_the_apps_of_a_screen_but_no_agent_with_its_own_screen(self):
         space = load_space()
         n = 1000 + os.getpid()  # no real screen has this number
@@ -903,6 +926,7 @@ class SweepTests(unittest.TestCase):
                 decoy.stdout.readline()
             found = {roles[pid] for pid in space.on_display(n, key=key)}
             self.assertEqual(found, {"app", "loop"})
+            self.assertEqual({roles[pid] for pid in space.on_display(n, key, lost=True)}, found)
             # Without the session key, only the app with DISPLAY is returned.
             self.assertEqual({roles[pid] for pid in space.on_display(n)}, {"app"})
 

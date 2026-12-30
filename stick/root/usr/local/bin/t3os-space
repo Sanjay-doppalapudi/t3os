@@ -177,7 +177,7 @@ def stat(pid: int) -> tuple[int, str]:
     return int(fields[1]), fields[19]
 
 
-def on_display(n: int, key: str = "", kept: bool = False) -> dict[int, str]:
+def on_display(n: int, key: str = "", kept: bool = False, *, lost: bool = False) -> dict[int, str]:
     """This user's processes outside space n's slice that were started with
     DISPLAY set to its display: pid -> start time. Agents start apps from
     their own shell with DISPLAY=:10N, so the slice does not hold them.
@@ -191,6 +191,9 @@ def on_display(n: int, key: str = "", kept: bool = False) -> dict[int, str]:
     screen. So it and all it started are left out, except with `kept`."""
     want = (f"\0DISPLAY={display(n)}\0".encode(), f"\0DISPLAY={display(n)}.0\0".encode())
     mark = (f"\0CLAUDE_CODE_SESSION_ID={key}\0".encode(), f"\0CODEX_THREAD_ID={key}\0".encode()) if key else ()
+    # When Xvnc dies, the agent can still be working. Its shell hook gives even
+    # headless jobs this DISPLAY. taken() must still see them before reusing n.
+    inherited = f"\0T3OS_SCREEN={key} {display(n)}\0".encode() if lost and key else None
     envs: dict[int, bytes] = {}
     for pid in map(int, filter(str.isdigit, os.listdir("/proc"))):
         try:
@@ -202,6 +205,8 @@ def on_display(n: int, key: str = "", kept: bool = False) -> dict[int, str]:
     found = {}
     for pid, env in envs.items():
         if not any(item in env for item in want):
+            continue
+        if inherited and inherited in env:
             continue
         try:
             # The space's own X server, window manager, and `launch` apps stop with its slice.
@@ -219,6 +224,8 @@ def on_display(n: int, key: str = "", kept: bool = False) -> dict[int, str]:
                 continue
             parent, found[pid] = stat(pid)
             while mark and any(item in envs.get(parent, b"") for item in mark) and name(parent) not in AGENTS | {TMUX}:
+                if inherited and inherited in envs[parent]:
+                    break
                 grand, started = stat(parent)
                 if name(parent) != "timeout":
                     found[parent] = started
@@ -245,7 +252,7 @@ def signal_if_same(pid: int, started: str, sig: int) -> None:
         os.close(fd)
 
 
-def sweep(n: int, key: str = "") -> None:
+def sweep(n: int, key: str = "", *, lost: bool = False) -> None:
     """Stops shell-started apps on space n before its X server goes, so they
     do not restart forever or reach the next agent's screen with this number.
     Scans for 3 s, sending SIGTERM to each match (also ones that appear during
@@ -254,7 +261,7 @@ def sweep(n: int, key: str = "") -> None:
     found; its children still are."""
     deadline = time.monotonic() + 3
     seen: dict[int, str] = {}
-    while procs := on_display(n, key):
+    while procs := on_display(n, key, lost=lost):
         new = {p: t for p, t in procs.items() if seen.get(p) != t}
         if new:
             print(f"space {n}: stopping {sorted(new)}", file=sys.stderr, flush=True)
@@ -263,7 +270,7 @@ def sweep(n: int, key: str = "") -> None:
             seen.update(new)
         if time.monotonic() > deadline:
             for _ in range(2):
-                for pid, started in on_display(n, key).items():
+                for pid, started in on_display(n, key, lost=lost).items():
                     signal_if_same(pid, started, signal.SIGKILL)
                 time.sleep(0.1)
             return
@@ -453,7 +460,7 @@ class Spaces:
                     with contextlib.suppress(OSError):
                         os.remove(record)
 
-    def destroy(self, n: int) -> None:
+    def destroy(self, n: int, *, lost: bool = False) -> None:
         # New shell commands of the session stop using the screen. A newer screen
         # of the same session keeps the file.
         key = self.keys.pop(n, "")
@@ -462,7 +469,7 @@ class Spaces:
                 if f.read() == f"{display(n)}\n":
                     os.remove(f.name)
         # Before the X server and before n is free, so a new space never gets them.
-        sweep(n, key)
+        sweep(n, key, lost=lost)
         subprocess.run(["systemctl", "--user", "stop", f"t3os-space-{n}.slice"], capture_output=True)
         shutil.rmtree(f"{HOME}/.cache/t3os/spaces/{n}", ignore_errors=True)
         if os.path.exists(x_socket(n)):
@@ -476,10 +483,13 @@ class Spaces:
         """The connection of screen n ended. T3 Code ends an agent after Stop, and after 2
         minutes with nothing to do, and the next message starts it again with the same key.
         So wait for that before the screen goes."""
+        lost = False
         with contextlib.suppress(OSError):  # with a full disk, the screen closes now
-            if n in self.keys and x_runs(n) and not self.wait(n, f"{BY_KEY}/{self.keys[n]}"):
-                return
-        self.destroy(n)
+            if n in self.keys:
+                lost = not x_runs(n)
+                if not lost and not self.wait(n, f"{BY_KEY}/{self.keys[n]}"):
+                    return
+        self.destroy(n, lost=lost)
 
     def wait(self, n: int, path: str) -> bool:
         """False if the session took screen n back."""
