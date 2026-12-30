@@ -66,7 +66,9 @@ class FileTests(unittest.TestCase):
     @unittest.skipUnless(shutil.which("apt-get"), "needs apt")
     def test_apt_get_waits_for_another_agent_to_finish_installing(self):
         import fcntl
+        import os
         import select
+        import time
 
         with tempfile.TemporaryDirectory() as tmp:
             # A private package database with one installed package. Nothing to download or install.
@@ -82,11 +84,20 @@ class FileTests(unittest.TestCase):
                 fcntl.lockf(lock, fcntl.LOCK_EX)
                 proc = subprocess.Popen(
                     ["apt-get", "install", "-y", "t3os-test"], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                    text=True, env={"PATH": "/usr/bin:/bin", "APT_CONFIG": str(conf)})
-                self.addCleanup(proc.wait)
+                    env={"PATH": "/usr/bin:/bin", "LC_ALL": "C", "APT_CONFIG": str(conf)})
+                self.addCleanup(proc.communicate)
                 self.addCleanup(proc.kill)
-                # Wait for the lock message or EOF before releasing the lock.
-                select.select([proc.stdout], [], [], 5)
+                # apt-get prints the lock path on stdout while waiting, without a newline.
+                deadline = time.monotonic() + 5
+                progress = b""
+                while os.fsencode(lock.name) not in progress:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0 or not select.select([proc.stdout], [], [], remaining)[0]:
+                        self.fail("apt-get did not report waiting for the lock within 5 seconds")
+                    chunk = proc.stdout.read1(4096)
+                    self.assertTrue(chunk, "apt-get exited without reporting a lock wait")
+                    progress += chunk
+                self.assertIn(b"Waiting for cache lock:", progress)
             _, error = proc.communicate(timeout=10)
             self.assertEqual(proc.returncode, 0, error)
 
