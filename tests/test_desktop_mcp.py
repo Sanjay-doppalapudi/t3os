@@ -260,6 +260,30 @@ class DesktopMcpTests(unittest.TestCase):
             server.type_text("one\ntwo\n")
         self.assertEqual(typed, ["one"])
 
+    def test_typing_never_continues_on_a_replacement_screen(self):
+        for first, rest, new in (("x" * 100, "end", 2), ("one", "\n", 1), ("é", "\n", 1)):
+            with self.subTest(first=first, new=new):
+                server = load_server()
+                server.SHARED_DISPLAY = None
+                server.space.update(n=1, display=":101", conn=object())
+                sent = []
+
+                def run(args, **kwargs):
+                    sent.append(args)
+                    if args[0] == "xdotool" and args[-1] == first:
+                        # Another tool recovered the screen between two parts of the text.
+                        server.space.update(n=new, display=f":{100 + new}", conn=object())
+                    return subprocess.CompletedProcess(args, 0, b"keycode   8 =\n", b"")
+
+                with mock.patch.multiple(server, KEYS_WAIT=0, owned=lambda: True, answers=lambda path: True), \
+                        mock.patch.object(subprocess, "run", run):
+                    with self.assertRaisesRegex(RuntimeError, "replaced"):
+                        server.type_text(first + rest)
+                    self.assertEqual([a[-1] for a in sent if a[0] == "xdotool"], [first])
+                    self.assertEqual(sent[-1][0], "xdotool")  # no keymap cleanup on the new screen
+                    server.type_text("next")
+                    self.assertEqual(sent[-1][-1], "next")
+
     def test_a_stopped_text_keeps_its_spare_keys_until_the_app_has_read_them(self):
         server, steps = load_server(), []
         server.SHARED_DISPLAY, server.calling.id = None, 7

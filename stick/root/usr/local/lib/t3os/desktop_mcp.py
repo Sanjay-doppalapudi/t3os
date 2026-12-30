@@ -170,6 +170,12 @@ def display() -> str:
                                f"DISPLAY={space['display']}. Start your apps again on "
                                f"DISPLAY={space['display']}. Chrome now saves downloads in "
                                f"~/Downloads/screen-{space['n']}/.")
+        # All parts of one text, including Return and keymap changes, belong to the
+        # first screen. Its replacement can reuse its number but never its connection.
+        if hasattr(calling, "typing"):
+            if calling.typing is not None and calling.typing is not space["conn"]:
+                raise RuntimeError("The screen was replaced while typing. Check what was typed before trying again.")
+            calling.typing = space["conn"]
         return space["display"]
 
 
@@ -453,11 +459,15 @@ def type_text(text: str) -> str:
     # xdotool types "\n" as Linefeed, which GTK ignores, and "\r" as Return.
     text = text.replace("\r\n", "\n").replace("\n", "\r")
     with input_lock:
-        # Only a private screen has one owner of its spare keys.
-        if text.isascii() or SHARED_DISPLAY:
-            type_keys(text)
-        else:
-            type_with_spare_keys(text)
+        calling.typing = None  # display() remembers the first connection for this call
+        try:
+            # Only a private screen has one owner of its spare keys.
+            if text.isascii() or SHARED_DISPLAY:
+                type_keys(text)
+            else:
+                type_with_spare_keys(text)
+        finally:
+            del calling.typing
     return told()
 
 
