@@ -413,7 +413,7 @@ sed 1d "answer$n"
     def test_an_already_ready_pc_after_a_temporary_name_is_still_skipped(self):
         new = "192.0.2.5\nbuild-1\nt3os\nfirst boot pending\n"
         ready = "192.0.2.5\nbuild-1\nbox\nready: ssh sam@box\nrestarted\n"
-        old = "192.0.2.9\nbuild-1\nother\nready: ssh sam@other\nrestarted\n"
+        old = "192.0.2.9\nbuild-1\nother\nready: ssh sam@other\nearlier\nrestarted\n"
         silent = "192.0.2.5\n"  # Still discovered, but no reply until it has a name.
         result = self.wait(new, *[silent] * 4, ready, second=old, args=())
         self.assertEqual((result.returncode, result.stdout.splitlines()[-1]), (0, "ready: 192.0.2.5"), result.stdout)
@@ -425,32 +425,33 @@ sed 1d "answer$n"
                 self.assertEqual((result.returncode, result.stdout.splitlines()[-1]), (0, "ready: 192.0.2.5"), result.stdout + result.stderr)
 
     def test_without_a_name_it_does_not_take_a_pc_that_was_ready_before(self):
-        old, new = "192.0.2.5\nbuild-1\nbox-1\nready: x\nrestarted\n", "192.0.2.9\nbuild-1\nbox-2\nready: x\nrestarted\n"
-        result = self.wait(old, old, new.replace("restarted\n", ""), new, args=("-i", "key"))
-        self.assertEqual((result.returncode, result.stdout.splitlines()[-1]), (0, "ready: 192.0.2.9"), result.stdout)
-
-    def test_an_already_ready_pc_can_be_silent_on_the_first_scan(self):
-        silent = "192.0.2.5\n"
-        old = "192.0.2.5\nbuild-1\nbox-1\nready: x\nrestarted\n"
+        silent = "192.0.2.5\n"  # found, but too busy to answer
+        old = "192.0.2.5\nbuild-1\nbox-1\nready: x\nearlier\nrestarted\n"
         new = "192.0.2.9\nbuild-1\nbox-2\nready: x\nrestarted\n"
-        for answers in ((silent, old, new), (silent, new)):
+        for answers in ((old, old, new.replace("restarted\n", ""), new), (silent, old, new), (silent, silent, old, old, new)):
             with self.subTest(answers=answers):
-                result = self.wait(*answers, args=())
+                result = self.wait(*answers, args=("-i", "key"))
                 self.assertEqual((result.returncode, result.stdout.splitlines()[-1]), (0, "ready: 192.0.2.9"), result.stdout)
-        result = self.wait(silent, old, args=("box-1",))
-        self.assertEqual((result.returncode, result.stdout.splitlines()[-1]), (0, "ready: 192.0.2.5"), result.stdout)
+                self.assertIn("skipping box-1 (already ready)", result.stdout)
+        # One that restarts while we wait is ours, also when it was silent until then. A name always counts.
+        for answers, args in (((silent, silent, new.replace(".9", ".5")), ()), ((silent, old), ("box-1",))):
+            with self.subTest(answers=answers, args=args):
+                result = self.wait(*answers, args=args)
+                self.assertEqual((result.returncode, result.stdout.splitlines()[-1]), (0, "ready: 192.0.2.5"), result.stdout)
 
-    def test_a_pc_with_a_fixed_name_can_be_silent_on_the_first_scan(self):
-        silent = "192.0.2.5\n"
-        ready = "192.0.2.5\nbuild-1\nbox\nready: ssh sam@box\nfixed name\nrestarted\n"
-        result = self.wait(silent, ready, args=())
-        self.assertEqual((result.returncode, result.stdout.splitlines()[-1]), (0, "ready: 192.0.2.5"), result.stdout)
-
-    def test_a_pc_with_a_generated_name_can_finish_during_the_wait(self):
-        silent = "192.0.2.5\n"
-        ready = "192.0.2.5\nbuild-1\nt3os-abcd\nready: ssh sam@t3os-abcd\nnew install\nrestarted\n"
-        result = self.wait(silent, ready, args=())
-        self.assertEqual((result.returncode, result.stdout.splitlines()[-1]), (0, "ready: 192.0.2.5"), result.stdout)
+    def test_the_pc_says_when_its_last_restart_was(self):
+        ask = (STICK / "wait.sh").read_text().split('"$user@$address" \'\n', 1)[1].split("' </dev/null", 1)[0]
+        with tempfile.TemporaryDirectory() as tmp:
+            for name, text in {"etc/t3os/build-id": "build-1\n", "etc/issue": "Ubuntu\n  t3os: ready: x\n",
+                               "var/lib/t3os/done": "", "proc/uptime": "300.25 1200.50\n"}.items():
+                Path(tmp, name).parent.mkdir(parents=True, exist_ok=True)
+                Path(tmp, name).write_text(text)
+            for waited, condition, end in ((299, "no", "earlier\nrestarted\n"), (300, "no", "restarted\n"), (299, "yes", "")):
+                with self.subTest(waited=waited, condition=condition):
+                    code = re.sub(r"/(etc|var|proc)/", rf"{tmp}/\1/", ask.replace("""'"$SECONDS"'""", str(waited)))
+                    result = subprocess.run(["bash", "-c", f"systemctl() {{ echo {condition}; }}; hostname() {{ echo box; }}\n{code}"],
+                                            capture_output=True, text=True)
+                    self.assertEqual(result.stdout, "build-1\nbox\nready: x\n" + end, result.stderr)
 
     def test_it_leaves_a_pc_that_gets_another_name(self):
         # Two PCs from one stick. The first one found is not the one that we wait for.
