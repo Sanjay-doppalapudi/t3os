@@ -164,6 +164,19 @@ finish: subiquity/Late/run: Command returned non-zero exit status 1.
             self.assertNotIn("Nothing was erased", text)
             self.assertIn("Treat its old data as gone.", " ".join(text.split()))
 
+    def test_a_failed_udev_wait_shows_the_command_instead_of_the_apt_settings(self):
+        apt = "Failed to configure apt features " + "x" * 400 + "\n"
+        command = "Command: ['udevadm', 'settle']\n"
+        failed = command + "Exit code: 1\n"
+        text = self.draw(("step", "2"), ("failed",), log=apt + failed)
+        self.assertIn("udevadm settle failed (exit 1)", text)
+        self.assertNotIn("apt features", text)
+        for log in (command + "Exit code: 0\n", command + "Command: ['other']\nExit code: 1\n",
+                    "Command: ['udevadm', 'settle', 'extra']\nExit code: 1\n"):
+            self.assertIn("Failed to configure apt", self.draw(("step", "2"), ("failed",), log=apt + log))
+        later = "Stderr: mount: bad superblock or other error.\n"
+        self.assertIn("mount: bad superblock", self.draw(("step", "2"), ("failed",), log=failed + later))
+
     def test_a_failure_shows_an_error_that_is_only_in_the_events(self):
         events = """subiquity/Install/install:
  subiquity/Install/install/curtin_install: installing missing packages
