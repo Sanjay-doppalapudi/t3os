@@ -135,7 +135,7 @@ failed)
     sed -nE 's/^((subiquity_echo|subiquity_event|subiquity_log|curtin_log)\..*)/-t \1/p'); } 2>/dev/null |
     sed -E '/^ +subiquity\//d; s|^subiquity/[^ ]*||' |
     awk -v cmd="Command: ['udevadm', 'settle']" '
-      settle && /^ *Exit code: +[1-9][0-9]* *$/ { print "udevadm settle failed (exit " $3 ")" }
+      settle && /^ *Exit code: +-?[1-9][0-9]* *$/ { print "udevadm settle failed (exit " $3 ")" }
       { print; sub(/^ +/, ""); settle = ($0 == cmd) }' |
     grep -vE "^ *(\+|start:|finish:|running |raise |Command: |Exit code|Reason: |Stdout: |mdadm: |An error occurred)" |
     grep -vE "returned non-zero|Command execution failure|Unexpected error while running|Stderr: *('')?$|^ *Traceback|before retry|dmesg\(1\)" |
