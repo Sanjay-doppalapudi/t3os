@@ -314,11 +314,32 @@ def x_file_blocks(path: str) -> bool:
     return True
 
 
+def shell_uses(n: int) -> bool:
+    """agent-shell.sh exports DISPLAY after Bash starts, so on_display() sees
+    only its children. Keep its record across daemon restarts, outside by-key."""
+    path = f"{DIR}/shells-{display(n)}"
+    try:
+        with open(path, errors="replace") as f:
+            for line in f:
+                if match := re.fullmatch(r"([0-9]{1,10}) ([0-9]+)\n", line):
+                    pid, started = int(match[1]), match[2]
+                    # Bash can exec a headless command with the same PID and start time.
+                    with contextlib.suppress(FileNotFoundError, ProcessLookupError):
+                        if stat(pid)[1] == started and os.path.samefile(f"/proc/{pid}/exe", "/bin/bash"):
+                            return True
+        os.remove(path)
+    except FileNotFoundError:
+        pass
+    except OSError:  # cannot check or remove this screen's records
+        return True
+    return False
+
+
 def taken(n: int) -> bool:
     """Something else uses n: an X server, a program on its port, an agent that outlived the
     last screen n, whose apps would open here, or files of that screen that nobody can delete."""
     path = x_socket(n)
-    if listens(n) or on_display(n, kept=True):
+    if listens(n) or shell_uses(n) or on_display(n, kept=True):
         return True
     with socket.socket(socket.AF_UNIX) as probe:
         # An X server with its own /tmp can still hold the display's abstract socket.

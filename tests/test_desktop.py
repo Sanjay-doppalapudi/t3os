@@ -404,6 +404,29 @@ class SpaceDaemonTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "all 3 spaces"):
             spaces.create("f")
 
+    @unittest.skipUnless(sys.platform == "linux", "the shell hook reads /proc")
+    def test_a_shell_between_commands_keeps_its_lost_screen_number_until_it_exits(self):
+        self.only(1)
+        spaces = self.space.Spaces()
+        n = spaces.create("Codex", "session")
+        hook = self.home / "agent-shell.sh"
+        hook.write_text((ROOT / "usr/local/lib/t3os/agent-shell.sh").read_text()
+                        .replace("/tmp/t3os-spaces", str(self.home)).replace("/tmp/.X11-unix", str(self.home)))
+        with socket.socket(socket.AF_UNIX) as x:
+            x.bind(self.space.x_socket(n))
+            shell = subprocess.Popen(["bash", "-eu", "-c", 'echo "$DISPLAY"; read -r _'], text=True,
+                                     stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                     env={"BASH_ENV": str(hook), "CODEX_THREAD_ID": "session"})
+            self.addCleanup(shell.communicate)
+            self.assertEqual(shell.stdout.readline().strip(), self.space.display(n))
+        # Bash has no child, and its own /proc environment predates the hook.
+        spaces.release(n)
+        fresh = self.space.Spaces()  # a daemon restart forgets the free queue
+        with self.assertRaisesRegex(RuntimeError, "all 1 spaces"):
+            fresh.create("Claude", "other")
+        shell.communicate("\n")
+        self.assertEqual(fresh.create("Claude", "other"), n)
+
     def test_two_screens_never_save_downloads_in_the_same_folder(self):
         spaces, folders = self.space.Spaces(), set()
         for n in (spaces.create("Claude"), spaces.create("Codex")):
