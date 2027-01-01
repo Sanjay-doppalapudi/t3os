@@ -314,6 +314,18 @@ def x_file_blocks(path: str) -> bool:
     return True
 
 
+def executable_id(pid: int) -> tuple[str, str]:
+    """Mount and inode of the running executable, as recorded by agent-shell.sh.
+    A package upgrade can put a different file at the same path."""
+    fd = os.open(f"/proc/{pid}/exe", os.O_PATH)
+    try:
+        with open(f"/proc/self/fdinfo/{fd}") as f:
+            info = dict(line.split() for line in f if line.startswith(("mnt_id:", "ino:")))
+        return info["mnt_id:"], info["ino:"]
+    finally:
+        os.close(fd)
+
+
 def shell_uses(n: int) -> bool:
     """agent-shell.sh exports DISPLAY after Bash starts, so on_display() sees
     only its children. Keep its record across daemon restarts, outside by-key."""
@@ -321,11 +333,11 @@ def shell_uses(n: int) -> bool:
     try:
         with open(path, errors="replace") as f:
             for line in f:
-                if match := re.fullmatch(r"([0-9]{1,10}) ([0-9]+)\n", line):
+                if match := re.fullmatch(r"([0-9]{1,10}) ([0-9]+) ([0-9]+) ([0-9]+)\n", line):
                     pid, started = int(match[1]), match[2]
                     # Bash can exec a headless command with the same PID and start time.
                     with contextlib.suppress(FileNotFoundError, ProcessLookupError):
-                        if stat(pid)[1] == started and os.path.samefile(f"/proc/{pid}/exe", "/bin/bash"):
+                        if stat(pid)[1] == started and executable_id(pid) == (match[3], match[4]):
                             return True
         os.remove(path)
     except FileNotFoundError:

@@ -29,20 +29,31 @@ if [[ $_t3os_key =~ ^[a-zA-Z0-9-]{1,64}$ ]]; then
     read -r _t3os_display <"/tmp/t3os-spaces/by-key/$_t3os_key" &&
     [[ ${T3OS_SCREEN:-} != "$_t3os_key $_t3os_display" ]] && # removed on purpose, such as env -u DISPLAY
     [[ $_t3os_display =~ ^:1[0-9][0-9]$ && -S /tmp/.X11-unix/X${_t3os_display#:} ]]; then
-    # /proc/PID/environ won't show this export. Reserve the number even between
-    # commands, using the PID and start time (field 22, after the name in parentheses).
+    # /proc/PID/environ won't show this export. Reserve the number even between commands.
+    _t3os_register() {
+      local pid stat fields key value mount inode
+      IFS=' ' read -r pid stat </proc/self/stat || return 1
+      IFS=' ' read -r -a fields <<<"${stat##*) }" || return 1  # start time is field 22
+      # Identify the running Bash even if a package upgrade replaces /bin/bash.
+      while IFS=$' \t' read -r key value; do
+        case $key in
+          mnt_id:) mount=$value ;;
+          ino:) inode=$value ;;
+        esac
+      done 3</proc/self/exe </proc/self/fdinfo/3 || return 1
+      [[ ${fields[19]:-} && ${mount:-} && ${inode:-} ]] &&
+        printf '%s %s %s %s\n' "$pid" "${fields[19]}" "$mount" "$inode" >>"/tmp/t3os-spaces/shells-$_t3os_display"
+    }
     if [[ $OSTYPE != linux* ]] || {
-      IFS=' ' read -r _t3os_pid _t3os_stat </proc/self/stat &&
-        IFS=' ' read -r -a _t3os_fields <<<"${_t3os_stat##*) }" &&
-        [[ ${_t3os_fields[19]:-} =~ ^[0-9]+$ ]] &&
-        printf '%s %s\n' "$_t3os_pid" "${_t3os_fields[19]}" >>"/tmp/t3os-spaces/shells-$_t3os_display" &&
+      _t3os_register &&
         # The screen could have closed before we registered.
         read -r _t3os_current <"/tmp/t3os-spaces/by-key/$_t3os_key" &&
         [[ $_t3os_current == "$_t3os_display" ]]
     } 2>/dev/null; then
       export DISPLAY="$_t3os_display" T3OS_SCREEN="$_t3os_key $_t3os_display"
     fi
-    unset _t3os_pid _t3os_stat _t3os_fields _t3os_current
+    unset -f _t3os_register
+    unset _t3os_current
   fi
 fi
 unset _t3os_key _t3os_display
