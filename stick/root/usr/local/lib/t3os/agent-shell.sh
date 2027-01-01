@@ -25,35 +25,32 @@ if [[ $_t3os_key =~ ^[a-zA-Z0-9-]{1,64}$ ]]; then
   fi
   # Every account can write to /tmp. Trust a screen only in this user's own folder.
   if [[ -z ${DISPLAY:-} && -z ${T3OS_DISPLAY:-} && -O /tmp/t3os-spaces && ! -L /tmp/t3os-spaces &&
-    -r /tmp/t3os-spaces/by-key/$_t3os_key ]] &&
-    read -r _t3os_display <"/tmp/t3os-spaces/by-key/$_t3os_key" &&
-    [[ ${T3OS_SCREEN:-} != "$_t3os_key $_t3os_display" ]] && # removed on purpose, such as env -u DISPLAY
-    [[ $_t3os_display =~ ^:1[0-9][0-9]$ && -S /tmp/.X11-unix/X${_t3os_display#:} ]]; then
-    # /proc/PID/environ won't show this export. Reserve the number even between commands.
-    _t3os_register() {
-      local pid stat fields key value mount inode
-      IFS=' ' read -r pid stat </proc/self/stat || return 1
-      IFS=' ' read -r -a fields <<<"${stat##*) }" || return 1  # start time is field 22
-      # Identify the running Bash even if a package upgrade replaces /bin/bash.
-      while IFS=$' \t' read -r key value; do
-        case $key in
-          mnt_id:) mount=$value ;;
-          ino:) inode=$value ;;
-        esac
-      done 3</proc/self/exe </proc/self/fdinfo/3 || return 1
-      [[ ${fields[19]:-} && ${mount:-} && ${inode:-} ]] &&
-        printf '%s %s %s %s\n' "$pid" "${fields[19]}" "$mount" "$inode" >>"/tmp/t3os-spaces/shells-$_t3os_display"
+    -r /tmp/t3os-spaces/by-key/$_t3os_key ]]; then
+    _t3os_attach() {
+      local display pid stat fields key value mount inode
+      read -r display <&4 || return 1
+      [[ ${T3OS_SCREEN:-} != "$_t3os_key $display" && # keeps env -u DISPLAY
+        $display =~ ^:1[0-9][0-9]$ && -S /tmp/.X11-unix/X${display#:} ]] || return 1
+      if [[ $OSTYPE == linux* ]]; then
+        # /proc/PID/environ won't show this export. Reserve the number even between commands.
+        IFS=' ' read -r pid stat </proc/self/stat || return 1
+        IFS=' ' read -r -a fields <<<"${stat##*) }" || return 1  # start time is field 22
+        # Identify the running Bash even if a package upgrade replaces /bin/bash.
+        while IFS=$' \t' read -r key value; do
+          case $key in
+            mnt_id:) mount=$value ;;
+            ino:) inode=$value ;;
+          esac
+        done 3</proc/self/exe </proc/self/fdinfo/3 || return 1
+        [[ ${fields[19]:-} && ${mount:-} && ${inode:-} ]] || return 1
+        printf '%s %s %s %s\n' "$pid" "${fields[19]}" "$mount" "$inode" >>"/tmp/t3os-spaces/shells-$display" || return 1
+        # A replacement can publish the same display after the allocator drops the old record.
+        [[ /dev/fd/4 -ef /tmp/t3os-spaces/by-key/$_t3os_key ]] || return 1
+      fi
+      export DISPLAY="$display" T3OS_SCREEN="$_t3os_key $display"
     }
-    if [[ $OSTYPE != linux* ]] || {
-      _t3os_register &&
-        # The screen could have closed before we registered.
-        read -r _t3os_current <"/tmp/t3os-spaces/by-key/$_t3os_key" &&
-        [[ $_t3os_current == "$_t3os_display" ]]
-    } 2>/dev/null; then
-      export DISPLAY="$_t3os_display" T3OS_SCREEN="$_t3os_key $_t3os_display"
-    fi
-    unset -f _t3os_register
-    unset _t3os_current
+    _t3os_attach 2>/dev/null 4<"/tmp/t3os-spaces/by-key/$_t3os_key" || :
+    unset -f _t3os_attach
   fi
 fi
-unset _t3os_key _t3os_display
+unset _t3os_key

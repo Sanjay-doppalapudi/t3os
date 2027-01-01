@@ -7,6 +7,7 @@ import io
 import json
 import os
 import re
+import select
 import shutil
 import socket
 import struct
@@ -436,6 +437,56 @@ class SpaceDaemonTests(unittest.TestCase):
         shell.stdin.flush()
         self.assertEqual(shell.stdout.readline(), "ready\n")
         self.assertEqual(fresh.create("Claude", "other"), n)
+
+    @unittest.skipUnless(sys.platform == "linux", "the shell hook reads /proc")
+    def test_a_shell_does_not_attach_to_a_replacement_using_the_same_display(self):
+        self.only(1)
+        taken = mock.patch.object(self.space, "taken", self.space.shell_uses)
+        taken.start()
+        self.addCleanup(taken.stop)
+        spaces = self.space.Spaces()
+        n = spaces.create("Codex", "session")
+        record = self.home / f"shells-{self.space.display(n)}"
+        record.touch()  # Stale records can be collected before the new shell appends.
+        hook = self.home / "agent-shell.sh"
+        source = (ROOT / "usr/local/lib/t3os/agent-shell.sh").read_text()
+        source = source.replace("/tmp/t3os-spaces", str(self.home)).replace("/tmp/.X11-unix", str(self.home))
+        source = source.replace(" && -S ", " && -e ")  # Stub the X socket check.
+        hook.write_text("""exec 7>&1
+printf() {
+    echo before >&7
+    read -r _
+    builtin printf "$@"
+    echo after >&7
+    read -r _
+}
+""" + source)
+
+        Path(self.space.x_socket(n)).touch()
+        with subprocess.Popen(["bash", "-eu", "-c", 'echo "${DISPLAY:-no-display}"'],
+                              text=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              env={"BASH_ENV": str(hook), "CODEX_THREAD_ID": "session"}) as shell:
+            try:
+                self.assertTrue(select.select([shell.stdout], [], [], 5)[0], "hook did not start registration")
+                self.assertEqual(shell.stdout.readline().strip(), "before")
+                spaces.release(n)
+
+                def remove(path):
+                    if Path(path) == record:
+                        shell.stdin.write("\n")
+                        shell.stdin.flush()
+                        self.assertTrue(select.select([shell.stdout], [], [], 5)[0], "registration did not finish")
+                        self.assertEqual(shell.stdout.readline().strip(), "after")
+                    os.unlink(path)
+
+                with mock.patch.object(self.space.os, "remove", side_effect=remove):
+                    self.assertEqual(spaces.create("Codex", "session"), n)
+                out, _ = shell.communicate("\n", timeout=5)
+                self.assertEqual(out.strip(), "no-display")
+                self.assertEqual(shell.returncode, 0)
+            finally:
+                if shell.poll() is None:
+                    shell.kill()
 
     def test_two_screens_never_save_downloads_in_the_same_folder(self):
         spaces, folders = self.space.Spaces(), set()
