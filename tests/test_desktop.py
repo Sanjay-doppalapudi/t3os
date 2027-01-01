@@ -505,10 +505,13 @@ class SpaceDaemonTests(unittest.TestCase):
         self.assertNotIn(new, (login, twin, other))
         space.KEEP_MAX = 1
         end(second, {new, twin, other}, {twin})  # the dead one closed too
+        self.mocks["sweep"].assert_any_call(login, "login", lost=True)  # X died during the wait
         end(third, {new, other}, {other})  # the oldest goes first
+        self.mocks["sweep"].assert_any_call(twin, "login", lost=False)
         end(first, {new}, {new})
         space.KEEP = 0
         end(start("login")[1], set(), set())
+        self.mocks["sweep"].assert_any_call(new, "login", lost=False)
         self.assertEqual(list(self.by_key.iterdir()), [])
 
     def test_a_number_that_something_else_uses_is_not_given_out(self):

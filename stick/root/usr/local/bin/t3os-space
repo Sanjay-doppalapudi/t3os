@@ -489,6 +489,7 @@ class Spaces:
                 lost = not x_runs(n)
                 if not lost and not self.wait(n, f"{BY_KEY}/{self.keys[n]}"):
                     return
+                lost = lost or not x_runs(n)  # Xvnc can die while the screen waits for its session
         self.destroy(n, lost=lost)
 
     def wait(self, n: int, path: str) -> bool:
@@ -498,7 +499,7 @@ class Spaces:
             with open(f"{path}.{n}", "w") as f:
                 f.write(display(n) + "\n")
             # Until the session takes the screen back, its new shell commands must not get
-            # this DISPLAY. The end of the wait stops everything that has it.
+            # this DISPLAY. A normal expiry stops the jobs that have it.
             with contextlib.suppress(FileNotFoundError), open(path) as f:
                 if f.read() == f"{display(n)}\n":  # not of a second agent with the same session
                     os.remove(path)
