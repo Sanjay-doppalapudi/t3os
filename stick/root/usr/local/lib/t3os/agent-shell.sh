@@ -27,7 +27,7 @@ if [[ $_t3os_key =~ ^[a-zA-Z0-9-]{1,64}$ ]]; then
   if [[ -z ${DISPLAY:-} && -z ${T3OS_DISPLAY:-} && -O /tmp/t3os-spaces && ! -L /tmp/t3os-spaces &&
     -r /tmp/t3os-spaces/by-key/$_t3os_key ]]; then
     _t3os_attach() {
-      local display pid stat fields key value mount inode registration
+      local display pid stat fields key value mount inode registration registered=false
       read -r display <&4 || return 1
       [[ ${T3OS_SCREEN:-} != "$_t3os_key $display" && # keeps env -u DISPLAY
         $display =~ ^:1[0-9][0-9]$ && -S /tmp/.X11-unix/X${display#:} ]] || return 1
@@ -47,13 +47,17 @@ if [[ $_t3os_key =~ ^[a-zA-Z0-9-]{1,64}$ ]]; then
         # Append both records to the same file, even if cleanup unlinks it in between.
         # Rewriting the file could drop another shell's registration.
         {
-          printf '%s\n' "$registration" || return 1
-          if [[ ! /dev/fd/4 -ef /tmp/t3os-spaces/by-key/$_t3os_key ]]; then
-            echo "-$registration"
-            return 1
+          if printf '%s\n' "$registration"; then
+            if [[ ! /dev/fd/4 -ef /tmp/t3os-spaces/by-key/$_t3os_key ]]; then
+              echo "-$registration"
+              return 1
+            fi
+            registered=true
           fi
-        } >>"/tmp/t3os-spaces/shells-$display" || return 1
+        } >>"/tmp/t3os-spaces/shells-$display" || :
       fi
+      # A full disk must not hide an otherwise usable screen.
+      [[ $registered == true || /dev/fd/4 -ef /tmp/t3os-spaces/by-key/$_t3os_key ]] || return 1
       export DISPLAY="$display" T3OS_SCREEN="$_t3os_key $display"
     }
     _t3os_attach 2>/dev/null 4<"/tmp/t3os-spaces/by-key/$_t3os_key" || :
