@@ -256,6 +256,9 @@ systemctl() {
                 shown = Path(tmp, "issue.d/t3os.issue").read_text()
                 bars[status] = re.search(r"\x1b\[\d+;(\d+)m  (\S.*?) +\x1b", shown).groups()
                 self.assertIn("  t3os: " + status.replace("\\", "\\\\") + "\n", shown)  # agetty reads \n
+            subprocess.run(["bash", "-c", script, "console", "installing x: y", *"123456789"], check=True,
+                           env={**os.environ, "minutes": "12"})
+            self.assertIn("  SETTING UP: STEP 10 OF 10, 12 MIN  ", Path(tmp, "issue.d/t3os.issue").read_text())
         self.assertEqual(re.findall(r"^t3os .*$", issue, re.M), ["t3os Alpha Release 0.0.1 (abcdef0)"])
         self.assertEqual(re.findall(r"^  t3os: .*$", issue, re.M), ["  t3os: ready: ssh a@b"])
         self.assertIn("Ubuntu 26.04 \\n (\\l)\n", issue)
@@ -288,6 +291,7 @@ class SpaceDaemonTests(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.home = Path(tmp.name)
         self.space.x_socket = lambda n: f"{tmp.name}/X{100 + n}"
+        self.space.x_lock = lambda n: f"{tmp.name}/.X{100 + n}-lock"
         self.by_key = self.home / "by-key"
         mocks = mock.patch.multiple(space, DIR=tmp.name, SOCK=f"{tmp.name}/ctl.sock", BY_KEY=str(self.by_key),
                                     HOME=tmp.name, sweep=mock.DEFAULT, in_space=mock.DEFAULT, subprocess=mock.DEFAULT,
@@ -334,6 +338,34 @@ class SpaceDaemonTests(unittest.TestCase):
         self.assertTrue(path.exists())
         self.assertFalse(self.space.taken(1))
         self.assertFalse(path.exists())
+
+    def test_a_lock_file_that_stops_xvnc_blocks_only_its_number(self):
+        self.only(2)
+        lock = Path(self.space.x_lock(1))
+        gone = subprocess.Popen(["true"])
+        gone.wait()
+        # Checked with Xvnc of Ubuntu 26.04: it starts with the files that are False here.
+        for text, blocks in ((f"{os.getpid():10}\n", True), ("helloworld\n", True), ("9999999999\n", True),
+                             (f"{gone.pid:10}\n", False), ("", False)):
+            with self.subTest(text=text):
+                lock.write_text(text)
+                self.assertEqual(self.space.taken(1), blocks)
+                self.assertEqual(lock.read_text(), text)
+        with mock.patch("os.getuid", return_value=os.getuid() + 1):  # Xvnc cannot replace it
+            self.assertTrue(self.space.taken(1))
+        lock.write_text(f"{os.getpid():10}\n")
+        with mock.patch("os.kill", side_effect=PermissionError):  # the PID of a kernel thread
+            self.assertEqual(self.space.Spaces().create("Claude"), 2)
+
+    def test_an_agent_hears_that_its_x_server_did_not_start(self):
+        spaces = self.space.Spaces()
+        for code in (3, 4):  # systemd: not active, no such unit
+            self.mocks["subprocess"].run.return_value.returncode = code
+            with self.assertRaisesRegex(RuntimeError, "did not start"):
+                spaces.create("Claude", "session")
+            self.assertEqual((spaces.live, (self.by_key / "session").exists()), ({}, False))
+        self.mocks["subprocess"].run.return_value.returncode = 0  # slow, but it runs
+        self.assertEqual(spaces.create("Claude", "session"), 3)
 
     def test_only_a_socket_file_is_removed_for_a_new_screen(self):
         self.only(1)
@@ -437,6 +469,44 @@ class SpaceDaemonTests(unittest.TestCase):
         shell.stdin.flush()
         self.assertEqual(shell.stdout.readline(), "ready\n")
         self.assertEqual(fresh.create("Claude", "other"), n)
+
+    @unittest.skipUnless(sys.platform == "linux", "the shell hook reads /proc")
+    def test_rejected_attachment_releases_only_its_own_reservation(self):
+        self.only(1)
+        n = self.space.Spaces().create("Codex", "session")
+        hook = self.home / "agent-shell.sh"
+        source = (ROOT / "usr/local/lib/t3os/agent-shell.sh").read_text()
+        source = source.replace("/tmp/t3os-spaces", str(self.home)).replace("/tmp/.X11-unix", str(self.home))
+
+        def start(command):
+            shell = subprocess.Popen(["bash", "-eu", "-c", command], text=True,
+                                     stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                     env={"BASH_ENV": str(hook), "CODEX_THREAD_ID": "session"})
+            self.addCleanup(shell.communicate)
+            return shell
+
+        with socket.socket(socket.AF_UNIX) as x:
+            x.bind(self.space.x_socket(n))
+            hook.write_text("""printf() {
+    builtin printf "$@"
+    echo registered >&7
+    read -r _
+}
+exec 7>&1
+""" + source)
+            rejected = start('echo "${DISPLAY:-no-display}"; read -r _')
+            self.assertEqual(rejected.stdout.readline(), "registered\n")
+            hook.write_text(source)
+            attached = start('echo "$DISPLAY"; read -r _')
+            self.assertEqual(attached.stdout.readline().strip(), self.space.display(n))
+            (self.by_key / "session").unlink()
+            rejected.stdin.write("\n")
+            rejected.stdin.flush()
+            self.assertEqual(rejected.stdout.readline(), "no-display\n")
+            self.assertTrue(self.space.shell_uses(n))
+            attached.communicate(timeout=5)
+            self.assertIsNone(rejected.poll())
+            self.assertFalse(self.space.shell_uses(n))
 
     @unittest.skipUnless(sys.platform == "linux", "the shell hook reads /proc")
     def test_a_shell_does_not_attach_to_a_replacement_using_the_same_display(self):
@@ -786,8 +856,11 @@ printf() {
         spaces.create("Claude")
         run = self.mocks["subprocess"].run
         refused = subprocess.CalledProcessError(1, ["tailscale", "status"], stderr="box.example.ts.net")
+        denied = subprocess.CalledProcessError(1, ["tailscale", "serve"], stderr="box: Access denied: serve config denied")
         for result, reason in ((refused, "CalledProcessError tailscale status"),
-                               (subprocess.TimeoutExpired(["tailscale"], 5), "TimeoutExpired tailscale"),
+                               (denied, "CalledProcessError tailscale serve "
+                                        "(access denied. Run this once: sudo tailscale set --operator=$USER)"),
+                               (subprocess.TimeoutExpired(["tailscale"], 5, stderr=b"box"), "TimeoutExpired tailscale"),
                                (UnicodeDecodeError("utf-8", b"box\xff", 3, 4, ""), "UnicodeDecodeError"),
                                ("null", "TypeError"), ("{}", "KeyError"), ("box", "JSONDecodeError"),
                                (FileNotFoundError("tailscale"), None)):
@@ -919,6 +992,7 @@ printf() {
                 if missing:
                     raise FileNotFoundError("tailscale")
                 raise subprocess.TimeoutExpired(cmd, kwargs["timeout"])
+            return mock.Mock(returncode=0)
 
         self.mocks["subprocess"].run.side_effect = run
         spaces = self.space.Spaces()

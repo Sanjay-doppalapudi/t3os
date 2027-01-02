@@ -41,8 +41,9 @@ import subprocess
 import sys
 import threading
 import time
+from collections import Counter
 from html import escape
-from stat import S_ISDIR, S_ISSOCK
+from stat import S_ISDIR, S_ISREG, S_ISSOCK
 
 DIR = "/tmp/t3os-spaces"
 SOCK = f"{DIR}/ctl.sock"
@@ -62,6 +63,10 @@ def display(n: int) -> str:
 
 def x_socket(n: int) -> str:
     return f"/tmp/.X11-unix/X{100 + n}"
+
+
+def x_lock(n: int) -> str:
+    return f"/tmp/.X{100 + n}-lock"
 
 
 def port(n: int) -> int:
@@ -293,6 +298,24 @@ def x_runs(n: int) -> bool:
     return listens(n) and os.path.exists(x_socket(n))
 
 
+def x_lock_blocks(path: str) -> bool:
+    """Xvnc would refuse to start because of this lock file. A killed X server leaves its file, and
+    later another process can get the PID in it. Xvnc itself replaces a file whose PID is gone."""
+    try:
+        st = os.lstat(path)
+        if S_ISREG(st.st_mode) and st.st_uid == os.getuid():
+            with open(path, "rb") as f:
+                pid = f.read(11)
+            if len(pid) < 11:  # a power cut can leave an empty file. Xvnc replaces that too
+                return False
+            os.kill(int(pid), 0)
+    except (FileNotFoundError, ProcessLookupError):
+        return False
+    except (OSError, ValueError, OverflowError):  # a process of another account, or no PID
+        pass
+    return True
+
+
 def x_file_blocks(path: str) -> bool:
     """An X server uses this socket file, or it is something that we must not delete. A killed
     X server leaves its file. That one goes, because start() waits for the file of the new server."""
@@ -332,13 +355,21 @@ def shell_uses(n: int) -> bool:
     path = f"{DIR}/shells-{display(n)}"
     try:
         with open(path, errors="replace") as f:
+            # A rejected attachment cancels one registration, even when other
+            # shells have appended theirs in the meantime.
+            records = Counter()
             for line in f:
-                if match := re.fullmatch(r"([0-9]{1,10}) ([0-9]+) ([0-9]+) ([0-9]+)\n", line):
-                    pid, started = int(match[1]), match[2]
-                    # Bash can exec a headless command with the same PID and start time.
-                    with contextlib.suppress(FileNotFoundError, ProcessLookupError):
-                        if stat(pid)[1] == started and executable_id(pid) == (match[3], match[4]):
-                            return True
+                if line.startswith("-"):
+                    records[line[1:]] -= 1
+                else:
+                    records[line] += 1
+        for line, count in records.items():
+            if count > 0 and (match := re.fullmatch(r"([0-9]{1,10}) ([0-9]+) ([0-9]+) ([0-9]+)\n", line)):
+                pid, started = int(match[1]), match[2]
+                # Bash can exec a headless command with the same PID and start time.
+                with contextlib.suppress(FileNotFoundError, ProcessLookupError):
+                    if stat(pid)[1] == started and executable_id(pid) == (match[3], match[4]):
+                        return True
         os.remove(path)
     except FileNotFoundError:
         pass
@@ -348,10 +379,11 @@ def shell_uses(n: int) -> bool:
 
 
 def taken(n: int) -> bool:
-    """Something else uses n: an X server, a program on its port, an agent that outlived the
-    last screen n, whose apps would open here, or files of that screen that nobody can delete."""
+    """Something else uses n: an X server, a lock file that stops a new one, a program on its port,
+    an agent that outlived the last screen n, whose apps would open here, or files of that screen
+    that nobody can delete."""
     path = x_socket(n)
-    if listens(n) or shell_uses(n) or on_display(n, kept=True):
+    if listens(n) or x_lock_blocks(x_lock(n)) or shell_uses(n) or on_display(n, kept=True):
         return True
     with socket.socket(socket.AF_UNIX) as probe:
         # An X server with its own /tmp can still hold the display's abstract socket.
@@ -418,6 +450,10 @@ class Spaces:
             if os.path.exists(x_socket(n)):
                 break
             time.sleep(0.1)
+        else:  # a slow PC can need longer, so this is an error only when systemd says that Xvnc ended
+            if subprocess.run(["systemctl", "--user", "is-active", "--quiet", x_unit]).returncode in (3, 4):
+                raise RuntimeError(f"the X server of {display(n)} did not start. Try again for another screen. "
+                                   f"Its log: journalctl --user -u {x_unit}")
         threading.Thread(target=keep_awake, args=(port(n),), daemon=True).start()
         # systemd stops units in the reverse order. Without this, the X server can go first, and
         # then these two fail.
@@ -451,6 +487,8 @@ class Spaces:
             before, failed = failed, {}
             for what, e in errors.items():
                 failed[what] = [type(e).__name__, *getattr(e, "cmd", [])]  # its text can have private names
+                if "Access denied" in str(getattr(e, "stderr", "")):  # bytes after a timeout
+                    failed[what].append("(access denied. Run this once: sudo tailscale set --operator=$USER)")
                 if failed[what] != before.get(what):
                     print(f"Tailscale forwards, {what}:", *failed[what], file=sys.stderr, flush=True)
                     pause = 1
@@ -605,7 +643,8 @@ def own_dir() -> None:
     except FileNotFoundError:
         sys.exit(f"no {DIR}: the screen service is not running")
     if not S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
-        sys.exit(f"{DIR} does not belong to this user. Remove it: sudo rm -rf {DIR}")
+        sys.exit(f"{DIR} does not belong to this user. The open screens of user ID {st.st_uid} can be in it. "
+                 "Ask before you delete it")
 
 
 def daemon() -> None:

@@ -27,7 +27,7 @@ if [[ $_t3os_key =~ ^[a-zA-Z0-9-]{1,64}$ ]]; then
   if [[ -z ${DISPLAY:-} && -z ${T3OS_DISPLAY:-} && -O /tmp/t3os-spaces && ! -L /tmp/t3os-spaces &&
     -r /tmp/t3os-spaces/by-key/$_t3os_key ]]; then
     _t3os_attach() {
-      local display pid stat fields key value mount inode
+      local display pid stat fields key value mount inode registration
       read -r display <&4 || return 1
       [[ ${T3OS_SCREEN:-} != "$_t3os_key $display" && # keeps env -u DISPLAY
         $display =~ ^:1[0-9][0-9]$ && -S /tmp/.X11-unix/X${display#:} ]] || return 1
@@ -43,9 +43,16 @@ if [[ $_t3os_key =~ ^[a-zA-Z0-9-]{1,64}$ ]]; then
           esac
         done 3</proc/self/exe </proc/self/fdinfo/3 || return 1
         [[ ${fields[19]:-} && ${mount:-} && ${inode:-} ]] || return 1
-        printf '%s %s %s %s\n' "$pid" "${fields[19]}" "$mount" "$inode" >>"/tmp/t3os-spaces/shells-$display" || return 1
-        # A replacement can publish the same display after the allocator drops the old record.
-        [[ /dev/fd/4 -ef /tmp/t3os-spaces/by-key/$_t3os_key ]] || return 1
+        registration="$pid ${fields[19]} $mount $inode"
+        # Append both records to the same file, even if cleanup unlinks it in between.
+        # Rewriting the file could drop another shell's registration.
+        {
+          printf '%s\n' "$registration" || return 1
+          if [[ ! /dev/fd/4 -ef /tmp/t3os-spaces/by-key/$_t3os_key ]]; then
+            echo "-$registration"
+            return 1
+          fi
+        } >>"/tmp/t3os-spaces/shells-$display" || return 1
       fi
       export DISPLAY="$display" T3OS_SCREEN="$_t3os_key $display"
     }

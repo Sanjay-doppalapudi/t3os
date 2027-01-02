@@ -10,6 +10,7 @@ import importlib.util
 import io
 import json
 import os
+import re
 import shutil
 import socket
 import sys
@@ -291,6 +292,25 @@ class FeedbackTests(CommandTests):
         self.assertEqual((code, len(self.server.posted)), (1, 1), out)
         self.assertEqual(self.draft()[0], 1, "the same report again")
 
+    def test_a_slow_doctor_does_not_change_a_report_that_another_agent_showed_or_sent(self):
+        for sent in (False, True):
+            def slow_doctor():
+                """In this time, another agent makes the same draft, and maybe sends it."""
+                with mock.patch.object(t3os, "failed_checks", return_value=["screen.browser"]):
+                    _, _, [name] = self.draft(f"sent {sent}")
+                if sent:
+                    self.assertEqual(self.run_command("feedback", "send", name, "--shown")[0], 0)
+                before.append((t3os.DRAFTS / f"{name}.json").read_bytes())
+                return ["boot.kernel"]
+
+            before = []
+            with self.subTest(sent=sent), mock.patch.object(t3os, "failed_checks", side_effect=slow_doctor):
+                code, out, [name] = self.draft(f"sent {sent}")
+                self.assertEqual((t3os.DRAFTS / f"{name}.json").read_bytes(), before[0])
+                self.assertEqual(code, int(sent), out)
+                self.assertIn("was sent on" if sent else "Failed checks: screen.browser", out)
+                (t3os.DRAFTS / f"{name}.json").unlink()
+
     def test_a_failed_send_keeps_the_draft_and_gives_the_link(self):
         _, _, [name] = self.draft()
         real = t3os.datetime
@@ -320,6 +340,13 @@ class FeedbackTests(CommandTests):
         for private in (host, "Attic Net", "correct", "horse", "192.0.2.7", "octocat", "example.com", secret, "aa:bb"):
             self.assertNotIn(private, both)
         self.assertIn("/etc/t3os/wifi.yaml", both)
+
+    def test_a_wifi_name_with_a_special_space_is_masked(self):
+        wifi = mock.Mock(stdout='"Sam’s\u00a0iPhone": {password: "x"}')
+        with mock.patch.object(t3os.subprocess, "run", return_value=wifi):
+            clean = t3os.masker()
+        for text in ("Sam’s\u00a0iPhone", t3os.tidy("Sam’s\u00a0iPhone"), r"Sam\xe2\x80\x99s\xc2\xa0iPhone"):
+            self.assertEqual(clean(f"ssid={text}"), "ssid=[redacted]")
 
     def test_drop_deletes_and_long_text_is_refused(self):
         _, _, [name] = self.draft()
@@ -373,6 +400,10 @@ class FeedbackTests(CommandTests):
 
 
 class UpdateTests(CommandTests):
+    def finish(self, action, *args, stdin=""):
+        attempt = t3os.open_start(self.lines())["attempt"]
+        return self.run_command("update", action, *args, "--attempt", str(attempt), stdin=stdin)
+
     def test_shows_the_commits_and_the_newest_instructions(self):
         self.publish(NEW)
         _, out = self.run_command("update")
@@ -400,6 +431,61 @@ class UpdateTests(CommandTests):
         self.assertEqual(self.run_command("update", "start", NEXT.commit)[0], 0)
         self.assertEqual(self.lines()[-1]["target"]["commit"], NEXT.commit)
 
+    def test_a_second_agent_cannot_take_over_an_open_update(self):
+        def slow_release_check():
+            with mock.patch.object(t3os, "newest_release", return_value=NEW):
+                self.assertEqual(self.run_command("update", "start", NEW.commit)[0], 0)
+            return NEXT
+
+        with mock.patch.object(t3os, "newest_release", slow_release_check):
+            self.assertEqual(self.run_command("update", "start", NEXT.commit)[0], 1)
+        self.assertEqual(self.lines()[-1]["target"]["commit"], NEW.commit)
+        before = self.history.read_bytes()
+        for release in (NEW, NEXT):
+            self.publish(release)
+            code, out = self.run_command("update", "start", release.commit)
+            self.assertEqual(code, 1, out)
+            self.assertIn("already open", out)
+            self.assertEqual(self.history.read_bytes(), before)
+
+    def test_a_late_decline_keeps_the_version_another_agent_just_installed(self):
+        self.publish(NEW)
+        before = t3os.history()
+        self.assertEqual(self.run_command("update", "start")[0], 0)
+        self.assertEqual(self.finish("done", stdin='{"applied": []}')[0], 0)
+        # The decline read the old history, but the other agent finished before it got the lock.
+        with mock.patch.object(t3os, "history", side_effect=[before, t3os.history()]):
+            code, out = self.run_command("update", "declined", NEW.version)
+        self.assertEqual(code, 0, out)
+        last = self.lines()[-1]
+        self.assertEqual((last["kind"], last["commit"]), ("update-declined", NEW.commit))
+        self.assertIn("This PC runs it.", self.run_command("info")[1])
+
+    def test_a_late_done_or_stop_cannot_end_a_retry_of_the_same_release(self):
+        self.publish(NEW)
+        _, out = self.run_command("update", "start")
+        first = re.search(r"--attempt (\d+)", out)[1]
+        self.assertEqual(self.run_command("update", "stopped", "interrupted", "--attempt", first)[0], 0)
+        _, out = self.run_command("update", "start")
+        second = re.search(r"--attempt (\d+)", out)[1]
+        self.assertNotEqual(first, second)
+        before = self.history.read_bytes()
+        result = '{"applied": []}'
+        for command in (("done",), ("stopped", "late")):
+            for attempt in ((), ("--attempt", first)):
+                code, out = self.run_command("update", *command, *attempt, stdin=result)
+                self.assertEqual(code, 1, out)
+                self.assertIn("--attempt", out)
+                self.assertEqual(self.history.read_bytes(), before)
+        self.assertEqual(self.run_command("update", "done", "--attempt", second, stdin=result)[0], 0)
+
+    def test_an_update_started_by_the_old_command_can_still_finish(self):
+        start = {**INSTALL, "kind": "update-started", "target": NEW._asdict()}
+        self.history.write_text(self.history.read_text() + json.dumps(start) + "\n")
+        code, out = self.run_command("update", "done", stdin='{"applied": []}')
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.lines()[-1]["commit"], NEW.commit)
+
     def test_records_an_update(self):
         self.publish(NEW)
         self.history.write_text(self.history.read_text() + '{"broken')
@@ -410,9 +496,9 @@ class UpdateTests(CommandTests):
         self.assertEqual((self.lines()[-1]["version"], self.lines()[-1]["target"]["version"]), ("0.0.1", "0.0.2"))
         self.assertIn("UNFINISHED UPDATE to 0.0.2", self.run_command("info")[1])
         for bad in ("", "[]", "{}", '{"applied": [], "version": ["9"]}', '{"applied": [], "skipped": ["x"]}'):
-            self.assertEqual(self.run_command("update", "done", stdin=bad)[0], 1, bad)
+            self.assertEqual(self.finish("done", stdin=bad)[0], 1, bad)
         result = {"applied": ["a"], "skipped": [{"item": "b", "why": "c"}], "kept": ["/etc/x"], "pending": ["restart the PC"]}
-        self.assertEqual(self.run_command("update", "done", stdin=json.dumps(result))[0], 0)
+        self.assertEqual(self.finish("done", stdin=json.dumps(result))[0], 0)
         last = self.lines()[-1]
         self.assertEqual({k: last[k] for k in result}, result)
         self.assertEqual((last["kind"], last["version"], last["commit"], last["from"]["version"], last["by"], last["modified"]),
@@ -427,7 +513,7 @@ class UpdateTests(CommandTests):
         self.publish(NEW)
         self.assertEqual(self.run_command("update", "start")[0], 0)
         with mock.patch.object(t3os, "CACHE", Path("/dev/null/x")):  # fails for root too
-            code, out = self.run_command("update", "done", stdin='{"applied": []}')
+            code, out = self.finish("done", stdin='{"applied": []}')
         self.assertEqual(code, 0, out)
         self.assertIn("Only the notice cache could not be written", out)
         self.assertIn("Recorded: updated.", out)
@@ -436,14 +522,16 @@ class UpdateTests(CommandTests):
     def test_info_keeps_pending_items_after_later_history_entries(self):
         self.publish(NEW)
         self.assertEqual(self.run_command("update", "start")[0], 0)
-        self.assertEqual(self.run_command("update", "done", stdin='{"applied": ["a"], "pending": ["restart the PC"]}')[0], 0)
+        self.assertEqual(self.finish("done", stdin='{"applied": ["a"], "pending": ["restart the PC"]}')[0], 0)
         self.publish(NEXT)
-        for args in (("update", "declined", "0.0.10"), ("update", "start"), ("update", "stopped", "waiting")):
+        for args in (("update", "declined", "0.0.10"), ("update", "start")):
             with self.subTest(args=args):
                 self.assertEqual(self.run_command(*args)[0], 0)
                 self.assertIn("Waits since the last update: restart the PC", self.run_command("info")[1])
+        self.assertEqual(self.finish("stopped", "waiting")[0], 0)
+        self.assertIn("Waits since the last update: restart the PC", self.run_command("info")[1])
         self.assertEqual(self.run_command("update", "start")[0], 0)
-        self.assertEqual(self.run_command("update", "done", stdin='{"applied": ["b"], "pending": []}')[0], 0)
+        self.assertEqual(self.finish("done", stdin='{"applied": ["b"], "pending": []}')[0], 0)
         self.assertNotIn("Waits since the last update:", self.run_command("info")[1])
 
     def test_the_stage_comes_from_the_new_release(self):
@@ -452,18 +540,18 @@ class UpdateTests(CommandTests):
             self.publish(NEW._replace(stage=after))
             self.run_command("update", "start")
             self.assertEqual((self.lines()[-1]["stage"], self.lines()[-1]["target"]["stage"]), (before, after))
-            self.run_command("update", "done", stdin='{"applied": []}')
+            self.finish("done", stdin='{"applied": []}')
             self.assertEqual((self.lines()[-1]["version"], self.lines()[-1]["stage"]), ("0.0.2", after))
 
     def test_info_lists_each_update_and_a_stopped_attempt(self):
         for release in (NEW, NEXT):
             self.publish(release)
             self.assertEqual(self.run_command("update", "start")[0], 0)
-            self.assertEqual(self.run_command("update", "done", stdin='{"applied": []}')[0], 0)
+            self.assertEqual(self.finish("done", stdin='{"applied": []}')[0], 0)
         self.publish(t3os.Release("0.0.11", "alpha", "d" * 40))
         self.assertEqual(self.run_command("update", "start")[0], 0)
         self.assertIn("UNFINISHED UPDATE to 0.0.11", self.run_command("info")[1])
-        self.assertEqual(self.run_command("update", "stopped", "panel check failed")[0], 0)
+        self.assertEqual(self.finish("stopped", "panel check failed")[0], 0)
         _, out = self.run_command("info")
         for part in ("Since then: 2 updates", "Updated to 0.0.2 (bbbbbbb) on ",
                      "Updated to 0.0.10 (ccccccc) on ", "Update to 0.0.11 (ddddddd) stopped on "):
@@ -474,9 +562,26 @@ class UpdateTests(CommandTests):
     def test_stopped_needs_a_reason(self):
         self.publish(NEW)
         self.run_command("update", "start")
-        self.assertEqual(self.run_command("update", "stopped")[0], 1)
-        self.assertEqual(self.run_command("update", "stopped", "half done")[0], 0)
+        self.assertEqual(self.finish("stopped")[0], 1)
+        self.assertEqual(self.finish("stopped", "half done")[0], 0)
         self.assertEqual((self.lines()[-1]["version"], self.lines()[-1]["why"]), ("0.0.1", "half done"))
+
+    def test_update_names_each_update_that_did_not_finish(self):
+        self.publish(NEW)
+        self.run_command("update", "start")
+        self.finish("stopped", "private notes")
+        self.publish(NEXT)
+        self.run_command("update", "declined", NEXT.version)
+        for tried in ([NEW.version], [NEW.version, NEXT.version]):
+            _, out = self.run_command("update")
+            self.assertEqual(re.findall(r"^UNFINISHED UPDATE to (\S+) ", out, re.M), tried)
+            self.assertIn(str(self.history), out)
+            self.assertNotIn("private notes", out)
+            self.assertIn(f"OLD={OLD.commit}", out)
+            if len(tried) == 1:
+                self.assertEqual(self.run_command("update", "start")[0], 0)
+        self.finish("done", stdin='{"applied": []}')
+        self.assertNotIn("UNFINISHED", self.run_command("update")[1])
 
     def notice(self, days=0):
         with mock.patch.object(t3os.time, "time", return_value=time.time() + days * 86400 + 1):
@@ -561,7 +666,7 @@ class UpdateTests(CommandTests):
         with mock.patch.object(t3os.time, "time", return_value=time.time() + 7200):
             self.run_command("update", "told")
         self.assertEqual(self.notice(days=3 / 24), "")
-        self.run_command("update", "stopped", "half done")
+        self.finish("stopped", "half done")
         self.assertEqual(self.notice(), "")
 
     def test_notice_is_silent_without_news_and_on_every_problem(self):
@@ -608,6 +713,34 @@ class DoctorTests(unittest.TestCase):
         self.assertEqual(clean("sk-" + "a1b2c3d4e5f6"), "[redacted]")
         self.assertEqual(clean("'/home/octocat/Code/secret/a.py' and ~/.t3/worktrees/secret/x, ~/.t3/userdata"),
                          "'~/Code/[redacted]' and ~/.t3/worktrees/[redacted], ~/.t3/userdata")
+        self.assertEqual(clean("/home/octocat/.t3/projects/shop/a.ts:3 ~/.t3/scratch/2026-12-30-my-tax-1a/x.py ~/.t3/runtime/a.log"),
+                         "~/.t3/projects/[redacted]:3 ~/.t3/scratch/[redacted] ~/.t3/runtime/a.log")
+
+    def test_mask_hides_the_user_in_the_name_of_a_mount(self):
+        for user, unit in (("octocat", "octocat"), ("ann-smith", r"ann\x2dsmith"), ("ann_s", "ann_s")):
+            clean = doctor.masker("box", {"attic"}, user)
+            self.assertEqual(clean(f"home-{unit}-.t3-userdata.mount: failed, home-{unit}.mount/start"),
+                             "home-USER-.t3-userdata.mount: failed, home-USER.mount/start")
+        plain = "home.mount var-lib-t3.mount home-octocats-x.mount the user-home-page"
+        self.assertEqual(doctor.masker("box", {"attic"}, "octocat")(plain), plain)
+
+    def test_mask_hides_a_name_that_a_wifi_tool_escaped(self):
+        clean = doctor.masker("box", {"attic"}, "octocat", ["Sam’s iPhone", 'Zoë "5G" \\o/ 🎉'])
+        for text in ("Sam’s iPhone", r"Sam\xe2\x80\x99s iPhone", 'Zoë "5G" \\o/ 🎉',
+                     r"Zo\xc3\xab \"5G\" \\o/ \xf0\x9f\x8e\x89", r'Zo\xc3\xab "5G" \x5co/ \xf0\x9f\x8e\x89'):
+            self.assertEqual(clean(f"ssid={text}\nSSID: '{text}' ok"), "ssid=[redacted]\nSSID: '[redacted]' ok")
+        plain = r"Sam\xe2\x80\x99s phone"
+        self.assertEqual(clean(plain), plain)
+        clean = doctor.masker("box", {"attic"}, "octocat", [" Sam’s net "])
+        self.assertEqual(clean(r"SSID: \x20Sam\xe2\x80\x99s net\x20"), "SSID: [redacted]")
+        self.assertEqual(doctor.masker("box", {"attic"}, "octocat", ["Aé", "ok"])(r"Aé A\xc3\xa9 ok"), "[redacted] [redacted] ok")
+
+    def test_mask_hides_projects_also_when_a_wifi_has_the_name_of_a_folder(self):
+        paths = "/home/octocat/Code/shop/a.py ~/.t3/scratch/my-tax/x '/home/octocat/.t3/projects/shop' /Users/octocat/src/shop"
+        for wifi in ("home", "Users", "octocat", "Code", "src", "projects", "scratch", ".t3", "~"):
+            for text in (wifi, wifi + " "):  # as `t3os feedback` gives it
+                out = doctor.masker("box", {"attic"}, "octocat", [text, text.strip()])(paths)
+                self.assertNotRegex(out, "shop|my-tax|octocat", wifi)
 
     def test_mask_hides_the_folder_names_of_claude_code(self):
         clean = doctor.masker("box", {"attic"}, "octocat")

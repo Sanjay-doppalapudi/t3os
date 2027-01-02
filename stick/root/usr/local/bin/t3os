@@ -221,6 +221,17 @@ def open_start(entries: List[dict]) -> Optional[dict]:
     return start
 
 
+def unfinished(entries: List[dict]) -> List[dict]:
+    """The starts since the last update that finished. The PC can still have files from each of them."""
+    starts: List[dict] = []
+    for entry in entries:
+        if entry.get("kind") in ("install", "updated"):
+            starts = []
+        elif entry.get("kind") == "update-started":
+            starts.append(entry)
+    return starts
+
+
 def first_line(path: str, pattern: str = "(.*)") -> str:
     try:
         match = re.search(pattern, Path(path).read_text(errors="replace"), re.M)
@@ -360,6 +371,7 @@ def masker() -> Callable[[str], str]:
     user = pwd.getpwuid(os.getuid())
     wifi = subprocess.run(["sudo", "-n", "cat", str(WIFI)], capture_output=True, text=True).stdout
     private = [user.pw_gecos.split(",")[0], *map(json.loads, re.findall(r'"(?:[^"\\]|\\.)+"', wifi))]
+    private += [tidy(text) for text in private]  # as in the report, where a special space is a normal one
     return doctor.masker("box", {socket.gethostname(), socket.gethostname().split(".")[0]}, user.pw_name, private)
 
 
@@ -393,8 +405,12 @@ def save(draft: dict) -> None:
     part.replace(path)
 
 
+def saved_draft(name: str) -> Optional[dict]:
+    return next((d for d in read_drafts() if d["id"] == name), None)
+
+
 def find_draft(name: str) -> dict:
-    draft = next((d for d in read_drafts() if d["id"] == name), None)
+    draft = saved_draft(name)
     if not draft:
         raise Stop(f"There is no draft '{name}'. See: t3os feedback list")
     return draft
@@ -494,11 +510,20 @@ def draft_report(args: argparse.Namespace) -> None:
         "hardware": hardware(), "kernel": os.uname().release}
     # The same report gets the same ID, so a loop makes one draft.
     name = hashlib.sha256(json.dumps(report).encode()).hexdigest()[:6]
-    known = next((d for d in read_drafts() if d["id"] == name), None)
-    if known and known.get("sent"):
-        raise Stop(f"This exact report was sent on {known['sent']}. Do not send it again.")
-    draft = known or {"id": name, "report": {**report, "failedChecks": failed_checks()}}
-    save(draft)
+    draft = saved_draft(name)
+    if not draft:
+        checks = failed_checks()
+        DRAFTS.mkdir(parents=True, exist_ok=True)
+        with (DRAFTS / "lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            # The doctor takes a while. In that time another agent can save this report, show it to the
+            # user and send it. Then that one counts, because the user said yes to it.
+            draft = saved_draft(name)
+            if not draft:
+                draft = {"id": name, "report": {**report, "failedChecks": checks}}
+                save(draft)
+    if draft.get("sent"):
+        raise Stop(f"This exact report was sent on {draft['sent']}. Do not send it again.")
     print(f"""{test_note()}Draft {name} is saved on this PC. Nothing was sent. "~", USER, box, IP and [redacted] replace private text.
 If something private is left, or it is wrong: t3os feedback drop {name}, and write it again.
 
@@ -584,13 +609,13 @@ def update(args: argparse.Namespace) -> None:
     if not entries:
         raise Stop(f"There is no record in {HISTORY}. UPDATING.md says how to start one: t3os update")
     now, start = entries[-1], open_start(entries)
-    line = {"time": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "kind": "",
-            **{key: now.get(key) for key in ("version", "stage", "commit", "modified")}}
     if args.action == "declined":
         if not number(args.text):
             raise Stop("Name the release that your user does not want: t3os update declined <version>")
-        line.update(kind="update-declined", target={"version": args.text})
+        line = {"kind": "update-declined", "target": {"version": args.text}}
     elif args.action == "start":
+        if start:
+            raise Stop("An update is already open. Run t3os update and check who is working on it.")
         newest = newest_release()
         if not newest:
             raise Stop("GitHub did not answer, so there is no release to update to. Nothing was recorded.")
@@ -601,16 +626,32 @@ def update(args: argparse.Namespace) -> None:
             raise Stop(f"This PC already runs {newest}. Nothing was recorded.")
         if number(newest.version) < number(now.get("version")):
             raise Stop(f"{newest} is older than this PC. Nothing was recorded.")
-        line.update(kind="update-started", target=newest._asdict())
+        line = {"kind": "update-started", "target": newest._asdict()}
     elif not start:
         raise Stop("No update is open. Run t3os update and follow the instructions.")
+    elif args.attempt != start.get("attempt"):  # both absent when an older command started the update
+        raise Stop("Use --attempt with the number from your own t3os update start. Nothing was recorded.")
     elif args.action == "stopped":
         if not args.text:
             raise Stop('Say what is done, what is left, and why: t3os update stopped "<text>"')
-        line.update(kind="update-stopped", target=start["target"], why=args.text)
+        line = {"kind": "update-stopped", "target": start["target"], "why": args.text}
     else:
-        line.update(done_line(now, start))
-    append({**line, "by": agent()})
+        line = done_line(now, start)
+
+    # GitHub and stdin can take a while. Check again under the lock before we append.
+    # A decline changes neither the installed version nor which update is open.
+    with HISTORY.open() as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        current, _ = history()
+        changed = any(e.get("kind") != "update-declined" for e in current[len(entries):])
+        if not current or (changed and args.action != "declined"):
+            raise Stop("Another command changed the update record. Nothing was recorded. Run t3os update again.")
+        if args.action == "start":
+            # The record is append-only. Two attempts can have the same commit and even the same time.
+            line["attempt"] = len(current) + 1
+        if args.action != "done":
+            line.update({key: current[-1].get(key) for key in ("version", "stage", "commit", "modified")})
+        append({"time": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), **line, "by": agent()})
     if args.action != "start":  # an agent can die in the middle, and then the next session must hear about it
         try:
             notice_state(told=time.time())
@@ -619,6 +660,7 @@ def update(args: argparse.Namespace) -> None:
     print(f"{test_note()}Recorded: {line['kind']}. This PC runs {label(line)}.")
     if args.action == "start":
         print(f"Update target: {newest.version} ({newest.commit}).")
+        print(f"Use --attempt {line['attempt']} with t3os update done or stopped.")
 
 
 def done_line(now: dict, start: dict) -> dict:
@@ -642,8 +684,11 @@ def show_update(entries: List[dict]) -> None:
     now, newest = (entries[-1] if entries else {}), newest_release()
     start = open_start(entries)
     print(f"{test_note()}This PC runs {label(now)}. {compare(now, newest).replace('See what changed: t3os update', '').strip()}")
-    if start:
-        print(f"UNFINISHED UPDATE to {label(start.get('target') or {})}, started {start.get('time')} by {start.get('by')}.")
+    tried = unfinished(entries)
+    for entry in tried:
+        print(f"UNFINISHED UPDATE to {label(entry.get('target') or {})}, started {entry.get('time')} by {entry.get('by')}.")
+    if tried:  # without the reason of a stop: it can have private text, and people post this output
+        print(f"Files from it can be on this PC. The end of {HISTORY} says what was done.")
     if newest and ((newest.commit == now.get("commit") and not start)
                    or number(newest.version) < number(now.get("version"))):
         # A release can have been withdrawn even when there is nothing to install.
@@ -767,6 +812,7 @@ def parse(argv: List[str]) -> argparse.Namespace:
                      help="record a step. `told`: your user knows about the release. `done` reads JSON on stdin. Without one: show the changes and the instructions")
     sub.add_argument("text", nargs="?",
                      help="the full NEW commit for `start`, the reason for `stopped`, the version for `declined`")
+    sub.add_argument("--attempt", type=int, help="for done and stopped, the number printed by start")
     sub.add_argument("--notice", action="store_true", help=argparse.SUPPRESS)
     sub.set_defaults(run=update)
     verbs.add_parser("doctor", help="check this PC. Changes nothing")

@@ -13,8 +13,13 @@ release (NEW), and the commands that put both in a Git checkout.
   release is not a yes: tell the user in a few lines what changes, and what closes or
   needs a restart. Run `t3os update told`, so that other sessions do not repeat it, and
   wait for the answer. If they say no, run `t3os update declined <version>` and stop.
-- **Look for an interrupted update.** `t3os info` shows a start with no end. Ask the
-  user if another agent still works on it. If not, continue it: a file that already
+- **Look for an unfinished update.** In `/var/lib/t3os/history.jsonl`, that is each
+  `update-started` after the last `install` or `updated`. An `update-stopped` ends the last
+  start before it, and its `why` says what is done and what is left. For each start with no
+  end, ask the user if another agent still works on it. If so, wait until it is done, and
+  start again here. If the last start is still open and nobody is working on it, run
+  `t3os update stopped "interrupted" --attempt N` with the `attempt` number of that start.
+  Omit `--attempt N` if the start has no number. Then continue: a file that already
   matches NEW is done. Trust the order of the history, not its times.
 - **Check the checkout.** The commit of the release tag must be NEW. If it is not, stop
   and tell the user. If it is, run `git checkout --no-overwrite-ignore --detach <NEW>` in the
@@ -23,7 +28,8 @@ release (NEW), and the commands that put both in a Git checkout.
   and `git status --porcelain` must print nothing. If it prints a file, somebody changed the
   checkout: stop and tell the user.
 - **Read.** In `CHANGELOG.md`, read each release after the one on this PC, oldest first.
-  Then read `git diff OLD NEW -- stick bin`.
+  Then read `git diff OLD NEW -- stick bin`. For each unfinished update, read
+  `git diff TRIED NEW -- stick bin` too. TRIED is the `target.commit` of its start.
 
 ## 2. Compare each changed file
 
@@ -38,8 +44,11 @@ release (NEW), and the commands that put both in a Git checkout.
 | Missing, and not in OLD | It is new. Install it |
 | Gone in NEW | Delete it if it is the same as OLD. Otherwise ask |
 
+A file that is the same as TRIED came from the unfinished update. Treat it as "Same as OLD".
+If somebody changed it after that, use TRIED as OLD for it.
+
 A service or timer that somebody turned off is also a local change. Leave it off. Do not
-touch files that the release did not change.
+touch files that are in none of these diffs.
 
 Outside `stick/root`, only `bin/t3os-doctor` (`/usr/local/bin/t3os-doctor`) and
 `stick/install-linux-user.sh` (`/usr/local/share/t3os/`) are on the PC. The other scripts
@@ -60,6 +69,8 @@ If `/var/lib/t3os/history.jsonl` is missing, start it with this line, as root wi
 1. Run `t3os doctor` and keep the output.
 2. Run `t3os update start <NEW>` with the full commit you checked. Stop on error.
    If the release changed, run `t3os update` and review the new release first.
+   Keep the attempt number it prints. Use it for N below. If an older command printed
+   no number, omit `--attempt N` even after installing the new command.
 
    Older versions ignore the argument. If `start` succeeds without printing a target,
    check `target.commit` on the last line of `/var/lib/t3os/history.jsonl`. If it
@@ -102,7 +113,7 @@ before, repair it, or put the file back from the backup.
 When every item is applied, or skipped with a reason:
 
 ```sh
-t3os update done <<'JSON'
+t3os update done --attempt N <<'JSON'
 {
   "applied": ["net-watchdog"],
   "skipped": [{"item": "kernel-source", "why": "26.04 has 7.3.0-10, older than the installed 7.3.0-15"}],
@@ -115,7 +126,7 @@ JSON
 
 `kept` lists each local change that you left in place, also a value that the release wanted
 to change. `doctor` lists the checks that got worse. If anything is unfinished, run
-`t3os update stopped "<what is done, what is left, and why>"` instead. The next agent
+`t3os update stopped "<what is done, what is left, and why>" --attempt N` instead. The next agent
 continues from there. Write `~` for the home folder, and no names or addresses.
 
 Then tell the user in a few lines: the new version, what you kept, what you skipped and
